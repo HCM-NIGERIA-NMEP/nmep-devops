@@ -49,7 +49,7 @@ module "db" {
   subnet_ids                    = "${module.network.private_subnets}"
   vpc_security_group_ids        = ["${module.network.rds_db_sg_id}"]
   availability_zone             = "${element(var.availability_zones, 0)}"
-  instance_class                = "db.m6g.xlarge"  ## postgres db instance type
+  instance_class                = "db.t4g.large"  ## postgres db instance type
   engine_version                = "15.17"   ## postgres version
   storage_type                  = "gp3"
   storage_gb                    = "250" 
@@ -189,13 +189,6 @@ module "ebs_csi_irsa" {
   }
 }
 
-module "bastion" {
-  source                        = "../modules/kubernetes/aws/bastion"
-  cluster_name                  = var.cluster_name
-  public_subnet_id              = module.network.public_subnets[0]
-  vpc_id                        = module.network.vpc_id  
-}
-
 resource "aws_security_group_rule" "rds_db_ingress_workers" {
   description              = "Allow node groups to communicate with RDS database"
   from_port                = 5432
@@ -222,22 +215,45 @@ data "aws_eks_cluster_auth" "cluster" {
   name = var.cluster_name
 }
 
+data "aws_eks_addon_version" "kube_proxy" {
+  addon_name         = "kube-proxy"
+  kubernetes_version = var.kubernetes_version
+  most_recent        = true
+}
+
+data "aws_eks_addon_version" "core_dns" {
+  addon_name         = "coredns"
+  kubernetes_version = var.kubernetes_version
+  most_recent        = true
+}
+
+data "aws_eks_addon_version" "aws_ebs_csi_driver" {
+  addon_name         = "aws-ebs-csi-driver"
+  kubernetes_version = var.kubernetes_version
+  most_recent        = true
+}
+
 resource "aws_eks_addon" "kube_proxy" {
   depends_on = [module.eks_managed_node_group]
   cluster_name      = var.cluster_name
   addon_name        = "kube-proxy"
+  addon_version     = data.aws_eks_addon_version.kube_proxy.version
   resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "OVERWRITE"
 }
 resource "aws_eks_addon" "core_dns" {
   depends_on = [module.eks_managed_node_group]
   cluster_name      = var.cluster_name
   addon_name        = "coredns"
+  addon_version     = data.aws_eks_addon_version.core_dns.version
   resolve_conflicts_on_create = "OVERWRITE"
+  resolve_conflicts_on_update = "OVERWRITE"
 }
 resource "aws_eks_addon" "aws_ebs_csi_driver" {
   depends_on = [module.eks_managed_node_group]
   cluster_name      = var.cluster_name
   addon_name        = "aws-ebs-csi-driver"
+  addon_version     = data.aws_eks_addon_version.aws_ebs_csi_driver.version
   service_account_role_arn = module.ebs_csi_irsa.arn
   resolve_conflicts_on_create = "OVERWRITE"
   resolve_conflicts_on_update = "OVERWRITE"
@@ -280,33 +296,27 @@ resource "kubernetes_storage_class" "ebs_csi_encrypted_gp3_storage_class" {
 
 }
 
-# provider "helm" {
-#   kubernetes = {
-#     host                   = data.aws_eks_cluster.cluster.endpoint
-#     cluster_ca_certificate = base64decode(data.aws_eks_cluster.cluster.certificate_authority[0].data)
-#     exec  = {
-#       api_version = "client.authentication.k8s.io/v1beta1"
-#       args        = ["eks", "get-token", "--cluster-name", var.cluster_name]
-#       command     = "aws"
-#     }
-#   }
-# }
-
-# provider "kubectl" {
-#   host                   = data.aws_eks_cluster.cluster.endpoint
-#   cluster_ca_certificate = base64decode(data.aws_eks_cluster.cluster.certificate_authority[0].data)
-#   load_config_file       = false
-#   lazy_load              = true
-#   exec {
-#     api_version = "client.authentication.k8s.io/v1beta1"
-#     args        = ["eks", "get-token", "--cluster-name", var.cluster_name]
-#     command     = "aws"
-#   }
-# }
-
 provider "helm" {
   kubernetes = {
-    config_path = "/home/thinkbig/egov/repos/nmep-devops/infra-as-code/terraform/aws-nmep-prd/config"
+    host                   = data.aws_eks_cluster.cluster.endpoint
+    cluster_ca_certificate = base64decode(data.aws_eks_cluster.cluster.certificate_authority[0].data)
+    exec  = {
+      api_version = "client.authentication.k8s.io/v1beta1"
+      args        = ["eks", "get-token", "--cluster-name", var.cluster_name]
+      command     = "aws"
+    }
+  }
+}
+
+provider "kubectl" {
+  host                   = data.aws_eks_cluster.cluster.endpoint
+  cluster_ca_certificate = base64decode(data.aws_eks_cluster.cluster.certificate_authority[0].data)
+  load_config_file       = false
+  lazy_load              = true
+  exec {
+    api_version = "client.authentication.k8s.io/v1beta1"
+    args        = ["eks", "get-token", "--cluster-name", var.cluster_name]
+    command     = "aws"
   }
 }
 
@@ -416,94 +426,6 @@ resource "helm_release" "karpenter" {
   ]
 }
 
-resource "kubectl_manifest" "karpenter_node_class" {
-  count = var.enable_karpenter ? 1 : 0
-  yaml_body = <<-YAML
-    apiVersion: karpenter.k8s.aws/v1
-    kind: EC2NodeClass
-    metadata:
-      name: default
-    spec:
-      amiFamily: AL2023
-      amiSelectorTerms:
-      - id: ami-01d4d80ad92c2468c
-      role: ${module.eks_managed_node_group.iam_role_name}
-      subnetSelectorTerms:
-        - tags:
-            karpenter.sh/discovery: ${module.eks.cluster_name}
-      securityGroupSelectorTerms:
-        - tags:
-            karpenter.sh/discovery: ${module.eks.cluster_name}
-      blockDeviceMappings:
-      - deviceName: /dev/xvda
-        ebs:
-          volumeSize: 100Gi
-          volumeType: gp3
-          deleteOnTermination: true
-      tags:
-        KubernetesCluster: ${var.cluster_name}
-        karpenter.sh/discovery: ${module.eks.cluster_name}
-  YAML
-
-  depends_on = [
-    helm_release.karpenter
-  ]
-}
-
-resource "kubectl_manifest" "karpenter_node_pool" {
-  count = var.enable_karpenter ? 1 : 0
-  yaml_body = <<-YAML
-    apiVersion: karpenter.sh/v1
-    kind: NodePool
-    metadata:
-      name: default
-    spec:
-      weight: 10
-      template:
-        metadata:
-          labels:
-            architecture: amd64
-            kubernetes.io/arch: amd64
-        spec:
-          nodeClassRef:
-            name: default
-            group: karpenter.k8s.aws  # Updated since only a single version will be served
-            kind: EC2NodeClass
-          requirements:
-            - key: "karpenter.k8s.aws/instance-category"
-              operator: In
-              values: ["r"]
-            - key: "karpenter.k8s.aws/instance-cpu"
-              operator: In
-              values: ["4"]
-            - key: "karpenter.k8s.aws/instance-family"
-              operator: In
-              values: ["r6i"]
-            - key: "node.kubernetes.io/instance-type"
-              operator: In
-              values: ["r6i.xlarge"]
-            - key: "kubernetes.io/arch"
-              operator: In
-              values: ["amd64"]
-            - key: "karpenter.sh/capacity-type"
-              operator: In
-              values: ["on-demand"]
-            - key: "topology.kubernetes.io/zone"
-              operator: In
-              values: ["af-south-1b"]              
-      disruption:
-        consolidationPolicy: WhenEmpty
-        consolidateAfter: 1m
-        budgets:
-        - nodes: "1"
-          reasons: 
-          - "Empty"
-          - "Drifted"
-  YAML
-  depends_on = [
-    kubectl_manifest.karpenter_node_class
-  ]
-}
 
 resource "kubectl_manifest" "karpenter_arm64_node_class" {
   count = var.enable_karpenter ? 1 : 0
@@ -515,7 +437,7 @@ resource "kubectl_manifest" "karpenter_arm64_node_class" {
     spec:
       amiFamily: AL2023
       amiSelectorTerms:
-      - id: ami-03e6c28ba78cf04ac
+      - id: ami-0f47537ef01d2399f
       role: ${module.eks_managed_node_group.iam_role_name}
       subnetSelectorTerms:
         - tags:
@@ -547,7 +469,6 @@ resource "kubectl_manifest" "karpenter_arm64_node_pool" {
     metadata:
       name: arm64-node-pool
     spec:
-      weight: 100
       template:
         metadata:
           labels:
