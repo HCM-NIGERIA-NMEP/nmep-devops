@@ -1,0 +1,157 @@
+# Karpenter night scale-down / day scale-up (cluster: ng-nmep-central-prd, karpenter.sh/v1)
+#
+# Schedule (IST), Monday-Friday only:
+#   22:30  karpenter-scale-down CronJob -> NodePool limits.cpu=0 + delete all NodeClaims
+#   23:00  ASG scheduled action         -> managed node group 0/0/0
+#   12:45  ASG scheduled action         -> managed node group back to 2
+#   13:15  karpenter-scale-up CronJob   -> restore NodePool limits, Karpenter provisions again
+# Saturday and Sunday: nothing runs, so the Friday 22:30 scale-down lasts until Monday 13:15.
+#
+# The ASG scheduled actions are in infra-as-code/terraform/aws-nmep-prd/night-scaler.tf.
+# Deployed by Argo CD app "nmep-prd-karpenter-night-scaler"
+# (config-as-code/helm/charts/argo-cd/karpenter-night-scaler/).
+# Test:   kubectl create job -n kube-system --from=cronjob/karpenter-scale-down test-down
+#         kubectl create job -n kube-system --from=cronjob/karpenter-scale-up   test-up
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: karpenter-night-scaler
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: karpenter-night-scaler
+rules:
+  - apiGroups: ["karpenter.sh"]
+    resources: ["nodepools"]
+    verbs: ["get", "list", "patch"]
+  - apiGroups: ["karpenter.sh"]
+    resources: ["nodeclaims"]
+    verbs: ["get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: karpenter-night-scaler
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: karpenter-night-scaler
+subjects:
+  - kind: ServiceAccount
+    name: karpenter-night-scaler
+    namespace: kube-system
+---
+# 22:30 IST Mon-Fri: stop Karpenter from launching nodes and remove the nodes it created.
+# The original limits.cpu of each NodePool is saved in an annotation so the morning job can restore it.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: karpenter-scale-down
+  namespace: kube-system
+spec:
+  schedule: "30 22 * * 1-5"
+  timeZone: "Asia/Kolkata"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1200
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 3
+      activeDeadlineSeconds: 1500   # must finish before the ASG goes to 0 at 23:00
+      ttlSecondsAfterFinished: 86400
+      template:
+        spec:
+          serviceAccountName: karpenter-night-scaler
+          restartPolicy: OnFailure
+          priorityClassName: system-cluster-critical
+          # Run only on the ASG (EKS managed node group) nodes, never on a Karpenter node
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                  - matchExpressions:
+                      - key: eks.amazonaws.com/nodegroup
+                        operator: Exists
+                      - key: karpenter.sh/nodepool
+                        operator: DoesNotExist
+          containers:
+            - name: kubectl
+              image: alpine/k8s:1.35.10
+              resources:
+                requests: { cpu: 50m, memory: 64Mi }
+                limits: { cpu: 200m, memory: 128Mi }
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  for np in $(kubectl get nodepools -o jsonpath='{.items[*].metadata.name}'); do
+                    cur=$(kubectl get nodepool "$np" -o jsonpath='{.spec.limits.cpu}')
+                    saved=$(kubectl get nodepool "$np" -o jsonpath='{.metadata.annotations.night-scaler/orig-cpu}')
+                    # Save the original value only once (a retry sees cpu=0 and must not overwrite it)
+                    if [ -z "$saved" ] && [ "$cur" != "0" ]; then
+                      kubectl annotate nodepool "$np" night-scaler/orig-cpu="${cur:-none}" --overwrite
+                    fi
+                    kubectl patch nodepool "$np" --type merge -p '{"spec":{"limits":{"cpu":"0"}}}'
+                    echo "nodepool/$np: limits.cpu 0 (was '${cur:-none}')"
+                  done
+                  kubectl delete nodeclaims --all --wait=false
+                  echo "NodeClaims marked for deletion; Karpenter will drain and terminate them."
+---
+# 13:15 IST Mon-Fri: restore NodePool limits (the ASG nodes come back at 12:45, so Karpenter is running again).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: karpenter-scale-up
+  namespace: kube-system
+spec:
+  schedule: "15 13 * * 1-5"
+  timeZone: "Asia/Kolkata"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 5
+      activeDeadlineSeconds: 3600
+      ttlSecondsAfterFinished: 86400
+      template:
+        spec:
+          serviceAccountName: karpenter-night-scaler
+          restartPolicy: OnFailure
+          # Lets this pod pre-empt app pods if the 2 ASG nodes are already full after the morning start
+          priorityClassName: system-cluster-critical
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                  - matchExpressions:
+                      - key: eks.amazonaws.com/nodegroup
+                        operator: Exists
+                      - key: karpenter.sh/nodepool
+                        operator: DoesNotExist
+          containers:
+            - name: kubectl
+              image: alpine/k8s:1.35.10
+              resources:
+                requests: { cpu: 50m, memory: 64Mi }
+                limits: { cpu: 200m, memory: 128Mi }
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  for np in $(kubectl get nodepools -o jsonpath='{.items[*].metadata.name}'); do
+                    orig=$(kubectl get nodepool "$np" -o jsonpath='{.metadata.annotations.night-scaler/orig-cpu}')
+                    [ -z "$orig" ] && { echo "nodepool/$np: nothing saved, skipping"; continue; }
+                    if [ "$orig" = "none" ]; then
+                      # NodePool had no cpu limit originally -> remove it (ignore if already gone)
+                      kubectl patch nodepool "$np" --type json -p '[{"op":"remove","path":"/spec/limits/cpu"}]' || true
+                    else
+                      kubectl patch nodepool "$np" --type merge -p "{\"spec\":{\"limits\":{\"cpu\":\"$orig\"}}}"
+                    fi
+                    kubectl annotate nodepool "$np" night-scaler/orig-cpu-
+                    echo "nodepool/$np: limits.cpu restored to '$orig'"
+                  done
