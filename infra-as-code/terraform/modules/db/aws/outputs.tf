@@ -22,3 +22,12 @@ output "db_instance_port" {
   description = "The database port"
   value       = "${aws_db_instance.rds_postgres.port}"
 }
+output "db_instance_arn" {
+  description = "ARN of the RDS instance"
+  value       = "${aws_db_instance.rds_postgres.arn}"
+}
+
+output "db_instance_identifier" {
+  description = "Identifier of the RDS instance"
+  value       = "${aws_db_instance.rds_postgres.identifier}"
+}
