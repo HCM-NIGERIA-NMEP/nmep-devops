@@ -49,7 +49,7 @@ module "db" {
   subnet_ids                    = "${module.network.private_subnets}"
   vpc_security_group_ids        = ["${module.network.rds_db_sg_id}"]
   availability_zone             = "${element(var.availability_zones, 0)}"
-  instance_class                = "db.t4g.large"  ## postgres db instance type
+  instance_class                = "db.t4g.small"  ## postgres db instance type
   engine_version                = "15.17"   ## postgres version
   storage_type                  = "gp3"
   storage_gb                    = "250" 
