@@ -196,6 +196,7 @@ project-factory:
     kubernetes.io/arch: amd64
 
 excel-ingestion:
+  java-tool-options: "-XX:+UnlockDiagnosticVMOptions -XX:-UseBASE64Intrinsics"
   initContainers:
     dbMigration:
       image:
